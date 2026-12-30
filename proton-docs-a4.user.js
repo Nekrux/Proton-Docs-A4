@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Proton Docs - foglio A4
 // @namespace    kevin.local
-// @version      5.0
+// @version      5.1
 // @description  Fogli A4, scorrimento a pagina, clic sul vuoto con inserimento rapido
 // @match        https://docs-editor.proton.me/*
 // @grant        GM_addStyle
@@ -18,7 +18,8 @@
   const W = 794, H = 1123, GAP = 32, MARGIN = 85;
   const LINE = 1.5, PITCH = H + GAP;
   const MAX_INSERT = 120, MAX_PAGES = 100;
-  const ENTER_BATCH = 16;
+  const ENTER_BATCH = 32;
+  const SMOOTH_WHEEL = true, WHEEL_LOCK_MS = 180;
   const SEL = '[data-lexical-editor="true"]';
   const EDITOR = SEL + '[contenteditable]';
 
@@ -89,6 +90,8 @@
     };
   }
 
+  // Leggi il layout naturale in blocco, calcola i salti in memoria,
+  // applica la paginazione con al massimo due stylesheet.
   function paginate(force = false) {
     const ed = editorOf();
     if (!ed) return;
@@ -104,54 +107,127 @@
     signature = sig;
 
     pushStyle.textContent = '';
-    // Misure naturali, prima dei margin-top artificiali.
     metrics = paragraphMetrics(ed, blocks.at(-1));
 
-    let css = '', lastPage = 0;
-    blocks.forEach((el, i) => {
-      let r = rectOf(ed, el);
-      const page = Math.max(0, Math.floor(r.top / PITCH));
-      let target = null;
-      if (page > 0 && r.top < page * PITCH + MARGIN - 1) {
-        target = page * PITCH + MARGIN;
-      } else if (r.bottom > page * PITCH + H - MARGIN + 1 &&
-                 r.height <= H - 2 * MARGIN) {
-        target = (page + 1) * PITCH + MARGIN;
-      }
-      if (target !== null) {
-        let margin = number(getComputedStyle(el).marginTop);
-        let rule = '';
-        // Due passate per tenere conto del collasso dei margini.
-        for (let k = 0; k < 2; k++) {
-          margin += target - r.top;
-          rule = `@media screen { :root body ${EDITOR} > :nth-child(${i + 1}) { margin-top: ${margin}px !important; } }\n`;
-          pushStyle.textContent = css + rule;
-          r = rectOf(ed, el);
-        }
-        css += rule;
-      }
-      lastPage = Math.max(lastPage, Math.floor((r.bottom - 1) / PITCH));
+    const origin = ed.getBoundingClientRect().top;
+    const natural = blocks.map(el => {
+      const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+      return {
+        top: r.top - origin, bottom: r.bottom - origin, height: r.height,
+        mt: number(style.marginTop), mb: number(style.marginBottom)
+      };
     });
 
+    const rules = [];
+    let shift = 0;
+    for (let i = 0; i < natural.length; i++) {
+      const n = natural[i];
+      const top = n.top + shift, b = n.bottom + shift;
+      const page = Math.max(0, Math.floor(top / PITCH));
+      let target = null;
+      if (page > 0 && top < page * PITCH + MARGIN - 1) {
+        target = page * PITCH + MARGIN;
+      } else if (b > page * PITCH + H - MARGIN + 1 && n.height <= H - 2 * MARGIN) {
+        target = (page + 1) * PITCH + MARGIN;
+      }
+      if (target === null) continue;
+      const delta = target - top;
+      let margin = n.mt + delta;
+      const prev = natural[i - 1];
+      // Stima l'effetto del collasso dei margini adiacenti.
+      if (prev && n.mt >= 0 && prev.mb >= 0) {
+        const gap = n.top - prev.bottom;
+        if (Math.abs(gap - Math.max(n.mt, prev.mb)) < 1.5) {
+          margin = gap + delta;
+        }
+      }
+      rules.push({ index: i, target, margin });
+      shift += delta;
+    }
+
+    const apply = () => {
+      pushStyle.textContent = rules.length ? '@media screen {\n' +
+        rules.map(r => `:root body ${EDITOR} > :nth-child(${r.index + 1}) { margin-top: ${r.margin}px !important; }`).join('\n') +
+        '\n}' : '';
+    };
+
+    if (rules.length) {
+      apply();
+      // Una sola lettura dopo l'applicazione; corregge eventuali margini
+      // collassati in modo diverso dal previsto.
+      const o = ed.getBoundingClientRect().top;
+      const actual = rules.map(r => blocks[r.index].getBoundingClientRect().top - o);
+      let accumulated = 0, corrected = false;
+      rules.forEach((r, i) => {
+        const diff = r.target - actual[i] - accumulated;
+        if (Math.abs(diff) <= 1) return;
+        const margin = Math.max(natural[r.index].mt, r.margin + diff);
+        accumulated += margin - r.margin;
+        corrected ||= Math.abs(margin - r.margin) > 0.1;
+        r.margin = margin;
+      });
+      if (corrected) apply();
+    }
+
+    const finalOrigin = ed.getBoundingClientRect().top;
+    let lastPage = 0;
+    for (const el of blocks) {
+      const b = el.getBoundingClientRect().bottom - finalOrigin;
+      lastPage = Math.max(lastPage, Math.floor((b - 1) / PITCH));
+    }
+
     pages = Math.max(lastPage + 2, wanted);
-    document.documentElement.style.setProperty('--a4-height', `${pages * PITCH - GAP}px`);
+    const height = `${pages * PITCH - GAP}px`;
+    if (document.documentElement.style.getPropertyValue?.('--a4-height') !== height) {
+      document.documentElement.style.setProperty('--a4-height', height);
+    }
   }
 
   function updateBadge() {
     const ed = editorOf();
-    if (ed) badge.textContent = `A4 v5.0 · ${pages} fogli · ${ed.children.length} blocchi` +
+    if (ed) badge.textContent = `A4 v5.1 · ${pages} fogli · ${ed.children.length} blocchi` +
       (filling ? ' · inserimento…' : result ? ' · ' + result : '');
   }
 
-  // Durante l'inserimento la paginazione è gestita dal codice del clic.
+  // Non misurare tutti i paragrafi cinque volte al secondo a riposo.
+  let watched = null, dirty = true;
+  const changeObserver = typeof MutationObserver === 'function'
+    ? new MutationObserver(() => { dirty = true; }) : null;
+  const resizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => { dirty = true; }) : null;
+
+  window.addEventListener('resize', () => { dirty = true; });
+  window.addEventListener('load', event => {
+    if (watched?.contains(event.target)) dirty = true;
+  }, true);
+  document.fonts?.ready.then(() => { dirty = true; });
+
   setInterval(() => {
     if (filling) return;
     try {
-      paginate();
+      const ed = editorOf();
+      if (ed !== watched) {
+        changeObserver?.disconnect();
+        resizeObserver?.disconnect();
+        watched = ed;
+        dirty = true;
+        if (ed) {
+          changeObserver?.observe(ed, {
+            subtree: true, childList: true, characterData: true,
+            attributes: true, attributeFilter: ['style', 'class', 'width', 'height']
+          });
+          resizeObserver?.observe(ed);
+        }
+      }
+      if (dirty || !changeObserver) {
+        dirty = false;
+        paginate();
+      }
       updateBadge();
     } catch (err) {
       signature = '';
-      badge.textContent = 'A4 v5.0 errore: ' + err.message;
+      dirty = true;
+      badge.textContent = 'A4 v5.1 errore: ' + err.message;
       if (!badge.isConnected) document.body?.append(badge);
     }
   }, 200);
@@ -219,12 +295,12 @@
   async function waitForBlocks(ed, previous, keepScroll) {
     for (let i = 0; i < 4; i++) {
       await Promise.resolve();
-      keepScroll();
       if (ed.childElementCount > previous) return true;
     }
     for (const delay of [0, 4, 12, 24]) {
-      await pause(delay);
+      // Ripristina lo scroll solo se stiamo cedendo un task al browser.
       keepScroll();
+      await pause(delay);
       if (!isWritable(ed)) return false;
       if (ed.childElementCount > previous) return true;
     }
@@ -311,7 +387,7 @@
         return { count, stop: true };
       }
       count += ed.childElementCount - before;
-      paginate(true);
+      paginate();
       keepScroll();
       if (res.error || !isBlankP(ed.lastElementChild)) return { count, stop: true };
     }
@@ -328,7 +404,7 @@
     const ok = document.execCommand('insertHTML', false, '<p><br></p>'.repeat(n));
     const changed = await waitForBlocks(ed, before, keepScroll);
     if (changed) {
-      paginate(true);
+      paginate();
       keepScroll();
       return { count: ed.childElementCount - before, stop: !isBlankP(ed.lastElementChild) };
     }
@@ -359,7 +435,7 @@
         made += added;
         if (!isBlankP(ed.lastElementChild)) break;
       }
-      paginate(true);
+      paginate();
       keepScroll();
       if (stalled || made === 0 || !isBlankP(ed.lastElementChild)) break;
     }
@@ -395,6 +471,7 @@
     e.preventDefault();
     filling = true;
     interrupted = false;
+    wheelTarget = null;
     result = '';
     const begin = performance.now();
     const sc = scrollerOf(ed);
@@ -413,7 +490,7 @@
     }`;
 
     try {
-      paginate(true);
+      paginate();
       if (!moveCaretToEnd(ed)) throw new Error('Impossibile posizionare il cursore');
       // Una sola attesa iniziale: sincronizza la selezione con Lexical.
       await pause(0);
@@ -441,7 +518,7 @@
       }
 
       if (isWritable(ed) && editorOf() === ed) {
-        paginate(true);
+        paginate();
         if (!interrupted) moveCaretToEnd(ed);
         keepScroll();
       }
@@ -463,13 +540,20 @@
     }
   });
 
-  // Rotella: una pagina per scatto. Shift = scroll normale, Ctrl = zoom.
+  // Rotella: animazione nativa e breve blocco degli eventi ripetuti.
+  let lastWheel = -Infinity, wheelTarget = null;
   window.addEventListener('wheel', e => {
-    if (e.ctrlKey || e.shiftKey || !e.deltaY || filling) return;
+    if (e.ctrlKey || e.shiftKey || !e.deltaY) return;
+    if (filling) { interrupted = true; return; }
     const ed = editorOf();
     if (!ed) return;
     const sc = scrollerOf(ed);
     if (!sc.contains(e.target)) return;
+    const nowTime = performance.now();
+    if (SMOOTH_WHEEL && nowTime - lastWheel < WHEEL_LOCK_MS) {
+      e.preventDefault();
+      return;
+    }
     const scTop = sc === document.scrollingElement ? 0 : sc.getBoundingClientRect().top;
     const base = ed.getBoundingClientRect().top - scTop + sc.scrollTop - GAP / 2;
     const view = sc.clientHeight;
@@ -482,7 +566,14 @@
     }
     const sorted = [...new Set(stops.map(s => Math.round(Math.min(max, Math.max(0, s)))))]
       .sort((a, b) => a - b);
-    const now = sc.scrollTop;
+    let now = sc.scrollTop;
+    // Se l'animazione precedente è ancora in corso, usa la sua
+    // destinazione, non una posizione intermedia.
+    if (SMOOTH_WHEEL && wheelTarget?.sc === sc &&
+        wheelTarget.direction === Math.sign(e.deltaY) &&
+        nowTime - lastWheel < 500) {
+      now = wheelTarget.top;
+    }
     const next = e.deltaY > 0 ? sorted.find(s => s > now + 4)
       : sorted.reverse().find(s => s < now - 4);
     if (next === undefined) {
@@ -490,10 +581,13 @@
         e.preventDefault();
         wanted = pages + 1;
         paginate();
+        updateBadge();
       }
       return;
     }
     e.preventDefault();
-    sc.scrollTo({ top: next, behavior: 'instant' });
+    lastWheel = nowTime;
+    wheelTarget = { sc, top: next, direction: Math.sign(e.deltaY) };
+    sc.scrollTo({ top: next, behavior: SMOOTH_WHEEL ? 'smooth' : 'instant' });
   }, { passive: false, capture: true });
 })();
