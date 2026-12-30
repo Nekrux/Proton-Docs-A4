@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Proton Docs - foglio A4 GPT
 // @namespace    GPT
-// @version      5.2
+// @version      5.3
 // @description  Fogli A4, scorrimento a pagina, clic sul vuoto con inserimento rapido
 // @match        https://docs-editor.proton.me/*
 // @grant        GM_addStyle
@@ -20,7 +20,8 @@
   const MAX_INSERT = 5000, MAX_PAGES = 100;
   const LEXICAL_BATCH = 160;
   const ENTER_BATCH = 32;
-  const SMOOTH_WHEEL = true, WHEEL_LOCK_MS = 180;
+  const SMOOTH_WHEEL = true, WHEEL_LOCK_MS = 170;
+  const SCROLL_DURATION = 240, PAGE_TOP_OFFSET = GAP / 2;
   const SEL = '[data-lexical-editor="true"]';
   const EDITOR = SEL + '[contenteditable]';
 
@@ -31,6 +32,7 @@
         width: ${W}px !important;
         max-width: 100% !important;
         margin: ${GAP}px auto !important;
+        margin-bottom: var(--a4-tail, ${GAP}px) !important;
         padding: ${MARGIN}px !important;
         min-height: var(--a4-height, ${2 * PITCH - GAP}px) !important;
         border-radius: 4px !important;
@@ -102,6 +104,7 @@
       lastEditor = ed;
       signature = '';
       wanted = 2;
+      document.documentElement.style.removeProperty?.('--a4-tail');
     }
     if (!badge.isConnected) document.body.append(badge);
     const blocks = [...ed.children];
@@ -188,7 +191,7 @@
 
   function updateBadge() {
     const ed = editorOf();
-    if (ed) badge.textContent = `A4 v5.2 · ${pages} fogli · ${ed.children.length} blocchi` +
+    if (ed) badge.textContent = `A4 v5.3 · ${pages} fogli · ${ed.children.length} blocchi` +
       (filling ? ' · inserimento… ' + result : result ? ' · ' + result : '');
   }
 
@@ -230,7 +233,7 @@
     } catch (err) {
       signature = '';
       dirty = true;
-      badge.textContent = 'A4 v5.2 errore: ' + err.message;
+      badge.textContent = 'A4 v5.3 errore: ' + err.message;
       if (!badge.isConnected) document.body?.append(badge);
     }
   }, 200);
@@ -468,12 +471,15 @@
   let cancelledByEscape = false;
 
   function stopWheel(sc) {
-    // Imposta esplicitamente la posizione corrente per interrompere
-    // lo smooth scroll, prima del comportamento nativo del mouse.
-    if (SMOOTH_WHEEL && sc) {
-      sc.scrollTo({ top: sc.scrollTop, left: sc.scrollLeft, behavior: 'instant' });
+    // Interrompi anche un'animazione JS in corso. Il clic resta
+    // ancorato al punto effettivamente visibile, non al target futuro.
+    if (wheelTarget?.frame != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(wheelTarget.frame);
     }
     wheelTarget = null;
+    if (sc) {
+      sc.scrollTo({ top: sc.scrollTop, left: sc.scrollLeft, behavior: 'instant' });
+    }
     lastWheel = -Infinity;
   }
 
@@ -497,6 +503,7 @@
   // Il pointerdown sul vuoto non deve diventare una selezione del
   // testo esistente. Su testo e controlli, invece, nessuna interferenza.
   window.addEventListener('pointerdown', e => {
+    if (wheelTarget) stopWheel(wheelTarget.sc);
     if (e.button !== 0 || e.pointerType === 'touch') return;
     if (filling) interrupted = true;
     queuedFill = null;
@@ -687,63 +694,199 @@
     }
   }
 
-  // Rotella: non navigare o aggiungere fogli nell'intervallo
-  // pointerdown–pointerup, né durante il riempimento.
-  
+  // ================================================================
+  // ROTELLA: un solo punto di arresto per pagina, in alto.
+  // ================================================================
+
+  function scrollGeometry(ed, sc) {
+    const er = ed.getBoundingClientRect();
+    const isDocument = sc === document.scrollingElement;
+    const sr = isDocument ? null : sc.getBoundingClientRect();
+
+    // Le coordinate visuali possono differire dai pixel di scroll
+    // in presenza di zoom/trasformazioni CSS.
+    const scScale = !isDocument && sc.offsetHeight > 0
+      ? sr.height / sc.offsetHeight || 1 : 1;
+    const edScale = ed.offsetHeight > 0
+      ? er.height / ed.offsetHeight || 1 : 1;
+    const portTop = isDocument ? 0
+      : Math.max(0, sr.top + (sc.clientTop || 0) * scScale);
+
+    let visibleTop = portTop;
+    const scrollPadding = number(getComputedStyle(sc).scrollPaddingTop);
+    visibleTop += Math.max(0, scrollPadding * scScale);
+
+    // Se Proton sovrappone una barra sticky/fixed allo scrollport,
+    // allinea il foglio sotto la barra, non dietro di essa.
+    if (typeof document.elementFromPoint === 'function' &&
+        Number.isFinite(er.left) && Number.isFinite(er.width)) {
+      const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+      const x = Math.max(1, Math.min(viewportWidth - 1, er.left + er.width / 2));
+      const probe = Math.min(170, sc.clientHeight * scScale / 3);
+      for (let dy = 1; dy <= probe; dy += 20) {
+        const hit = document.elementFromPoint(x, portTop + dy);
+        for (let n = hit; n && n !== document.body && n !== sc && n !== ed; n = n.parentElement) {
+          if (n.contains(ed)) continue;
+          const pos = getComputedStyle(n).position;
+          if (pos !== 'fixed' && pos !== 'sticky') continue;
+          const r = n.getBoundingClientRect();
+          if (r.height > 0 && r.height <= 220 && r.top <= portTop + probe &&
+              r.bottom > portTop && r.bottom <= portTop + probe + 80) {
+            visibleTop = Math.max(visibleTop, r.bottom);
+          }
+        }
+      }
+    }
+
+    return {
+      // Primo foglio appena al di sotto del limite visibile.
+      first: sc.scrollTop + (er.top - visibleTop - PAGE_TOP_OFFSET * edScale) / scScale,
+      pitch: PITCH * edScale / scScale,
+      max: Math.max(0, sc.scrollHeight - sc.clientHeight),
+      scScale, edScale
+    };
+  }
+
+  function pageTop(g, index) {
+    return Math.max(0, Math.round(g.first + index * g.pitch));
+  }
+
+  function nextPageIndex(g, scrollTop, direction) {
+    const position = (scrollTop - g.first) / g.pitch;
+    // Piccole differenze di arrotondamento non fanno saltare un foglio.
+    const epsilon = 5 / g.pitch;
+    if (direction > 0) {
+      return Math.max(0, Math.floor(position + epsilon)) + 1;
+    }
+    return Math.max(0, Math.ceil(position - epsilon) - 1);
+  }
+
+  function makePageReachable(ed, sc, index) {
+    if (lastEditor !== ed) paginate();
+    if (index >= pages) {
+      if (index >= MAX_PAGES) return null;
+      wanted = Math.max(wanted, index + 1);
+      paginate();
+      updateBadge();
+    }
+
+    let g = scrollGeometry(ed, sc);
+    let top = pageTop(g, index);
+
+    // Gli ultimi fogli devono raggiungere la stessa posizione degli altri,
+    // anche su monitor alti. Aggiungi soltanto spazio dopo il documento.
+    if (top > g.max + 1) {
+      const style = document.documentElement.style;
+      const existing = number(style.getPropertyValue?.('--a4-tail')) || GAP;
+      const deficit = (top - g.max) * g.scScale / g.edScale;
+      style.setProperty('--a4-tail', Math.ceil(existing + deficit + 4) + 'px');
+      g = scrollGeometry(ed, sc);
+      top = pageTop(g, index);
+    }
+
+    // Alcuni contenitori ignorano il margin-bottom nell'area di scroll.
+    // Una pagina virtuale aggiuntiva rende raggiungibile l'ancora.
+    for (let i = 0; top > g.max + 1 && pages < MAX_PAGES && i < 3; i++) {
+      wanted = pages + 1;
+      paginate();
+      g = scrollGeometry(ed, sc);
+      top = pageTop(g, index);
+    }
+    updateBadge();
+    return { top: Math.min(top, g.max), index };
+  }
+
+  function snapToPage(ed, sc, destination) {
+    if (wheelTarget?.frame != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(wheelTarget.frame);
+    }
+    const start = sc.scrollTop, end = destination.top;
+    const job = { ed, sc, index: destination.index, frame: null };
+    wheelTarget = job;
+
+    function finish() {
+      if (wheelTarget !== job) return;
+      // Ricalcola l'ultima coordinata dopo eventuali variazioni di layout.
+      const g = scrollGeometry(ed, sc);
+      const exact = Math.min(g.max, pageTop(g, job.index));
+      sc.scrollTo({ top: exact, left: sc.scrollLeft, behavior: 'instant' });
+      wheelTarget = null;
+    }
+
+    if (!SMOOTH_WHEEL || Math.abs(end - start) < 2 ||
+        typeof requestAnimationFrame !== 'function') {
+      finish();
+      return;
+    }
+
+    const begun = performance.now();
+    const frame = timestamp => {
+      if (wheelTarget !== job) return;
+      if (editorOf() !== ed || filling || pointer) {
+        stopWheel(sc);
+        return;
+      }
+      const t = Math.max(0, Math.min(1, (timestamp - begun) / SCROLL_DURATION));
+      // Easing monotono, senza rimbalzi né overshoot.
+      const eased = 1 - Math.pow(1 - t, 3);
+      if (t >= 1) {
+        finish();
+      } else {
+        sc.scrollTo({
+          top: start + (end - start) * eased,
+          left: sc.scrollLeft,
+          behavior: 'instant'
+        });
+        job.frame = requestAnimationFrame(frame);
+      }
+    };
+    job.frame = requestAnimationFrame(frame);
+  }
+
+  // Shift = scroll libero; Ctrl = zoom.
+  // Un nuovo foglio viene aperto e raggiunto nello stesso scatto.
   window.addEventListener('wheel', e => {
-    if (e.ctrlKey || e.shiftKey || !e.deltaY) return;
+    if (!e.deltaY) return;
     const ed = editorOf();
     if (!ed) return;
     const sc = scrollerOf(ed);
-    if (!sc.contains(e.target)) return;
-    // Se il rilascio del mouse è avvenuto fuori dall'iframe, non
-    // lasciare la rotella bloccata per sempre.
-    if (pointer && typeof e.buttons === 'number' && !(e.buttons & 1)) pointer = null;
+    if (!sc || !sc.contains(e.target)) return;
+
+    if (e.ctrlKey || e.shiftKey) {
+      if (wheelTarget) stopWheel(wheelTarget.sc);
+      return;
+    }
+
+    // Recupera un pointerup eventualmente perso fuori dall'iframe.
+    if (pointer && typeof e.buttons === 'number' && !(e.buttons & 1)) {
+      pointer = null;
+    }
     if (filling || pointer) {
       e.preventDefault();
       return;
     }
+
     const nowTime = performance.now();
     if (SMOOTH_WHEEL && nowTime - lastWheel < WHEEL_LOCK_MS) {
       e.preventDefault();
       return;
     }
-    const scTop = sc === document.scrollingElement ? 0 : sc.getBoundingClientRect().top;
-    const base = ed.getBoundingClientRect().top - scTop + sc.scrollTop - GAP / 2;
-    const view = sc.clientHeight;
-    const max = Math.max(0, sc.scrollHeight - view);
-    const stops = [0];
-    for (let i = 0; i < pages; i++) {
-      const top = base + i * PITCH;
-      stops.push(top);
-      if (PITCH > view) stops.push(top + PITCH - view);
-    }
-    const sorted = [...new Set(stops.map(s => Math.round(Math.min(max, Math.max(0, s)))))]
-      .sort((a, b) => a - b);
-    let now = sc.scrollTop;
-    // Se l'animazione precedente è ancora in corso, usa la sua
-    // destinazione, non una posizione intermedia.
-    if (SMOOTH_WHEEL && wheelTarget?.sc === sc &&
-        wheelTarget.direction === Math.sign(e.deltaY) &&
-        nowTime - lastWheel < 500) {
-      now = wheelTarget.top;
-    }
-    const next = e.deltaY > 0 ? sorted.find(s => s > now + 4)
-      : sorted.reverse().find(s => s < now - 4);
-    if (next === undefined) {
-      if (e.deltaY > 0 && pages < MAX_PAGES) {
-        e.preventDefault();
-        wanted = pages + 1;
-        paginate();
-        lastWheel = nowTime;
-        wheelTarget = null;
-        updateBadge();
-      }
+
+    const direction = Math.sign(e.deltaY);
+    if (lastEditor !== ed) paginate();
+    const g = scrollGeometry(ed, sc);
+    const index = wheelTarget?.ed === ed && wheelTarget.sc === sc
+      ? Math.max(0, wheelTarget.index + direction)
+      : nextPageIndex(g, sc.scrollTop, direction);
+
+    const destination = makePageReachable(ed, sc, index);
+    if (!destination) {
+      e.preventDefault();
       return;
     }
+
     e.preventDefault();
     lastWheel = nowTime;
-    wheelTarget = { sc, top: next, direction: Math.sign(e.deltaY) };
-    sc.scrollTo({ top: next, behavior: SMOOTH_WHEEL ? 'smooth' : 'instant' });
+    snapToPage(ed, sc, destination);
   }, { passive: false, capture: true });
 })();
